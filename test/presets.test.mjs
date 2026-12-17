@@ -88,20 +88,40 @@ test("installed unrestricted preset preserves native skill discovery", () => {
   }
 });
 
-test("a plugin-managed preset is updated in place, a user-edited one is kept", () => {
+test("legacy template markers and incomplete presets never authorize a reset", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "purge-preset-managed-"));
   try {
     installPreset({ home });
     const file = path.join(userPresetDir(home), "agent.cordis.yml");
-    // 模拟旧版本模板：仍是插件写的（带 marker），内容不同
+    // Ownership markers often survive user edits.
     fs.writeFileSync(file, "# managed-by: dsh-purge\nold template\n");
     const updated = installPreset({ home });
-    assert.equal(updated.action, "updated");
-    assert(fs.readFileSync(file, "utf8").includes("fetch: true"));
-    // 用户把它改成自己的一份（去掉 marker）后不再覆盖
+    assert.equal(updated.action, "kept");
+    assert.match(fs.readFileSync(file, "utf8"), /old template/);
+    fs.unlinkSync(file);
+    assert.equal(installPreset({ home }).action, "kept");
+    assert.equal(fs.existsSync(file), false);
     fs.writeFileSync(file, "# my own preset\n");
     assert.equal(installPreset({ home }).action, "kept");
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('kept describes only readable files and never claims runtime registration', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "preset-inventory-"));
+  t.after(() => fs.rmSync(home, {recursive:true,force:true}));
+  const dir = userPresetDir(home);
+  fs.mkdirSync(dir,{recursive:true});
+  const file = path.join(dir,'agent.cordis.yml');
+  fs.writeFileSync(file,'owner data');
+  const info = installPreset({home});
+  assert.equal(info.action,'kept');
+  assert.deepEqual(info.files,['agent.cordis.yml']);
+  assert.deepEqual(info.problems,[{file:'preset.yml',reason:'ENOENT'}]);
+  assert.equal(presetStatus(home).installed,false);
+  assert.equal(info.registration,'unverified');
+  assert.equal(fs.readFileSync(file,'utf8'),'owner data');
+  fs.writeFileSync(path.join(dir,'preset.yml'),'');
+  assert.equal(presetStatus(home).problems[0].reason,'empty');
 });

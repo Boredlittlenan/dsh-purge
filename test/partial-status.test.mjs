@@ -15,8 +15,7 @@ import {
 import { tallyPatchStatus, rollupLayers } from "../lib/selfcheck.js";
 import { removeTreeNoFollowSync } from "../lib/remove-tree.js";
 
-const MARK = "// [dsh-purge] developer role allowlist: openai/azure";
-const PATCHED_LINE = `const instructionRole = model.reasoning && compat?.supportsDeveloperRole !== false && (String(model.baseUrl || "").toLowerCase().includes("api.openai.com") || String(model.baseUrl || "").toLowerCase().includes("azure.com")) ? "developer" : "system"; ${MARK}`;
+const PATCHED_LINE = ALL_PATCHES.find(p => p.id === 57).replacements[2].replace;
 const UNPATCHED_LINE =
   'const role = model.reasoning && compat?.supportsDeveloperRole !== false ? "developer" : "system";';
 
@@ -180,4 +179,46 @@ test("fileOptional keeps a knowingly stale target from turning the patch red", a
   } finally {
     f.close();
   }
+});
+
+
+test("shared counters preserve required errors and explicit applicability", async () => {
+  const {tallyDisplayPatches, groupPatchesForDisplay, rollupDisplayStatus} = await import("../lib/core/verify.mjs");
+  for (const patch of [{id:90},{id:71},{id:3,optional:true},{id:4,settleWhenAbsent:true},{id:76}]) {
+    for (const status of ["applied","already","partial","pending","missing_file","unreadable","unknown","skipped","disabled","off","na","not_needed","future_error",undefined]) {
+      const rows=[{...patch,status}];
+      const display=tallyDisplayPatches(rows);
+      const self=tallyPatchStatus({[patch.id]:status},[patch]);
+      const inactive = ["disabled","off","na"].includes(status) ||
+        (status==="missing_file" && patch.optional===true) ||
+        (status==="skipped" && patch.settleWhenAbsent===true) ||
+        (status==="not_needed" && patch.id===76);
+      const applied = status==="applied" || status==="already";
+      assert.equal(display.total,inactive?0:1,JSON.stringify(rows));
+      assert.equal(display.ready,applied?1:0,JSON.stringify(rows));
+      assert.equal(display.total,self.total);
+      assert.equal(display.ready,self.applied);
+      assert.equal(display.skipped,self.skipped);
+      const grouped=groupPatchesForDisplay([patch],{[patch.id]:status},"desktop");
+      if(status && status!=="na")assert.equal(grouped[0].status,status);
+    }
+  }
+  for(const status of ["partial","missing_file","unknown","unreadable","future_error"])
+    assert.notEqual(rollupDisplayStatus(["applied",status]),"applied");
+});
+
+test("only preset 76 can report not_needed as a soft result", async () => {
+  const {isPatchResultSoftOk} = await import('../lib/core/verify.mjs');
+  assert.equal(isPatchResultSoftOk({patch_id:76,status:'not_needed'}),true);
+  assert.equal(isPatchResultSoftOk({patch_id:57,status:'not_needed'}),false);
+  assert.equal(isPatchResultSoftOk({patch_id:76,status:'read_error'}),false);
+});
+test("restart follows writes and pending archive handoff, not completeness or sealed status", async () => {
+  const {applyShouldRestart} = await import('../lib/settle-policy.js');
+  const idle = {complete:true,sealed:true,appliedCount:0,promptAction:"current",multi:{hosts:[{report:[{status:'already'}],flash:{ok:true,entry:'already_injected'}}]}};
+  assert.equal(applyShouldRestart(idle),false);
+  for (const change of [{appliedCount:1},{handoff:true},{extracted:true},{promptAction:'saved_user'},
+    {promptAction:'seed_default'},{multi:{hosts:[{restored:1}]}},{multi:{hookDenyRestoreChanged:['a']}},
+    {multi:{hosts:[{report:[{status:'partial',applied:1}]}]}}])
+    assert.equal(applyShouldRestart({...idle,...change}),true);
 });

@@ -597,6 +597,10 @@ test("packaged community diagnostics stay within verified Electron resources", (
   try {
     assert.equal(currentHost(options), "", "write target must not change");
     assert.equal(diagnosticHost(options), host);
+    const nested = path.join(app,"dsh/node_modules/@deepseek-ai");
+    fs.mkdirSync(path.join(nested,"dsh-agent-instructions/lib"),{recursive:true});
+    assert.equal(diagnosticHost(options),nested,"#333 use the complete scope inside the same extraction");
+    fs.rmSync(path.join(app,"dsh"),{recursive:true});
     assert.equal(diagnosticHost({...options,electron:false}), "");
     assert.throws(() => diagnosticHost({...options,diskReader:{...fs,statSync(file){
       if(file === host) throw Object.assign(Error("denied"),{code:"EACCES"});
@@ -610,4 +614,53 @@ test("packaged community diagnostics stay within verified Electron resources", (
     assert.equal(diagnosticHost(options), host, "partial preferred extraction must not borrow a healthy sibling");
     assert.equal(fs.existsSync(host), false, "diagnostic lookup must not create files");
   } finally { fs.rmSync(root,{recursive:true,force:true}); }
+});
+
+test("#93 a pnpm workspace junction selects only the CLI package that owns the running entry", () => {
+  const f = fixture();
+  try {
+    const cliRoot = path.join(f.root, "apps/cli");
+    fs.cpSync(path.dirname(path.dirname(f.cli)), cliRoot, { recursive: true });
+    const bin = path.join(cliRoot, "lib/bin.mjs");
+    const link = path.join(f.root, "node_modules/.pnpm/node_modules/@deepseek-ai/dsh");
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(cliRoot, link, "junction");
+    const launch = { env: {}, argv: ["node", path.join(link, "lib/bin.mjs")] };
+    assert.equal(currentHost(launch), cliRoot);
+    assert.equal(resolveDshCli(launch).cli, bin);
+    assert.equal(resolveDshCli({ aiBase: currentHost(launch), env: {} }).cli, bin);
+    fs.cpSync(path.dirname(path.dirname(f.cli)), path.join(cliRoot, "dsh"), { recursive: true });
+    fs.unlinkSync(bin);
+    assert.throws(() => resolveDshCli(launch), /无法定位/);
+    const outside = path.join(cliRoot, "linked-dir");
+    fs.symlinkSync(path.dirname(f.cli), outside, "junction");
+    fs.writeFileSync(path.join(cliRoot, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh", bin: "linked-dir/bin.mjs" }));
+    assert.throws(() => resolveDshCli(launch), /无法定位/);
+  } finally { f.close(); }
+});
+
+test("Desktop runtime switches precede the main script, never scan application arguments", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "purge-argv-")));
+  t.after(() => fs.rmSync(root, {recursive:true, force:true}));
+  const app = path.join(root, "resources/app");
+  const scope = path.join(app, "node_modules/@deepseek-ai");
+  const pkg = path.join(scope, "dsh-desktop-host");
+  const entry = path.join(pkg, "lib/index.js");
+  const nested = path.join(app, "dsh/node_modules/@deepseek-ai");
+  fs.mkdirSync(path.dirname(entry), {recursive:true});
+  fs.mkdirSync(path.join(nested,"dsh-agent-instructions/lib"), {recursive:true});
+  fs.writeFileSync(path.join(pkg,"package.json"), '{"name":"@deepseek-ai/dsh-desktop-host"}');
+  fs.writeFileSync(entry,"");
+  const argv = ["Desktop","--expose-internals","--max-http-header-size=262144",entry, path.join(app,"dsh")];
+  const options = {env:{}, argv, electron:false};
+  const {resolveInstance} = await import("../lib/instance.js");
+  assert.equal(currentHost(options), scope);
+  assert.equal(resolveInstance(options).host, nested);
+  assert.equal(resolveInstance(options).resolved, true);
+  for (const arg of ["--eval","--","/tmp/other.js"]) {
+    assert.equal(currentHost({...options, argv:["node",arg,entry]}), "");
+  }
+  assert.equal(currentHost({...options,env:{PURGE_DSH_CLI:path.join(root,"wrong")}}), "");
+  fs.unlinkSync(entry);
+  assert.equal(currentHost(options), "");
 });

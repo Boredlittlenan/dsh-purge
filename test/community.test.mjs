@@ -128,6 +128,7 @@ test("no host layout still blocks writes with a clear message", () => {
     assert.equal(none.level, "no-host");
     assert.equal(none.patch_writes_allowed, false);
     assert.throws(() => requirePatchCompatibility(empty), /未定位到宿主/);
+    assert.doesNotMatch(compatibility(empty).message, /自动继续|解开 app\.asar/);
   } finally {
     fs.rmSync(empty, { recursive: true, force: true });
   }
@@ -319,7 +320,7 @@ test("release checksum failure stops before installation", async () => {
   try {
     globalThis.fetch = async (url) =>
       new Response(
-        String(url).endsWith("sums")
+        String(url).endsWith("SHA256SUMS.txt")
           ? "0".repeat(64) + "  " + PACKAGE + "-1.2.0.tgz"
           : "wrong bytes",
       );
@@ -327,8 +328,8 @@ test("release checksum failure stops before installation", async () => {
       installRelease(f.manager, {
         ref: "v1.2.0",
         version: "1.2.0",
-        asset: "https://github.com/fixture/asset",
-        sums: "https://github.com/fixture/sums",
+        asset: "https://github.com/kingcharleslzy-ai/dsh-purge/releases/download/v1.2.0/dsh-purge-community-1.2.0.tgz",
+        sums: "https://github.com/kingcharleslzy-ai/dsh-purge/releases/download/v1.2.0/SHA256SUMS.txt",
       }, globalThis.fetch),
       /SHA256/,
     );
@@ -618,4 +619,95 @@ test('missing CLI preflight stops before profile installation or checkpoint muta
   assert.equal(f.installs.length,0);
   assert(!fs.existsSync(path.join(f.manager.base,'install-recovery')));
  } finally {fs.rmSync(f.home,{recursive:true,force:true});}
+});
+
+for (const source of ["latest/download/dsh-purge-community.tgz","download/v1.7.21/dsh-purge-community-1.7.21.tgz"])
+test("failed migration restores exact disabled profile and dependency: "+source, async t => {
+  const fixture = setup();
+  t.after(fixture.close);
+  const manifest = path.join(fixture.profile, "package.json");
+  const previous = JSON.parse(fs.readFileSync(manifest));
+  previous.dependencies[PACKAGE] = "https://github.com/kingcharleslzy-ai/dsh-purge/releases/"+source;
+  previous.dsh.profile.bundles = ["unrelated-plugin"];
+  const original = JSON.stringify(previous, null, 2);
+  fs.writeFileSync(manifest, original);
+  fixture.manager.installer = async () => {
+    assert.match(JSON.parse(fs.readFileSync(manifest)).dependencies[PACKAGE], /^file:/);
+    throw Error("fixture installer failure");
+  };
+  await assert.rejects(fixture.manager.install(fixture.candidate), /fixture installer failure/);
+  assert.equal(fs.readFileSync(manifest, "utf8"), original);
+  assert.equal(fs.readFileSync(path.join(fixture.profile, "cordis.patch.yml"), "utf8"), "PRIVATE CURRENT SETTINGS");
+});
+
+test("an installer can initialize a fresh profile manifest", async t => {
+  const fixture = setup();
+  t.after(fixture.close);
+  const manifest = path.join(fixture.profile, "package.json");
+  fs.unlinkSync(manifest);
+  fixture.manager.installer = async () => {
+    fs.writeFileSync(manifest, JSON.stringify({private:true}));
+  };
+  await fixture.manager.install(fixture.candidate);
+  assert.deepEqual(JSON.parse(fs.readFileSync(manifest)).dsh.profile.bundles, [PACKAGE]);
+});
+
+test('missing shipped file after a successful install rolls back before registration', async t => {
+  const f = setup();
+  t.after(f.close);
+  fs.rmSync(f.root, {recursive:true});
+  const manifest = path.join(f.profile,'package.json');
+  const original = JSON.stringify({dependencies:{'unrelated-plugin':'keep'},dsh:{profile:{bundles:['unrelated-plugin']}}});
+  fs.writeFileSync(manifest,original);
+  const other = path.join(f.profile,'node_modules/unrelated-plugin');
+  fs.mkdirSync(other,{recursive:true});
+  fs.writeFileSync(path.join(other,'index.js'),'leave alone');
+  const pack = path.join(f.home,'candidate/package');
+  fs.writeFileSync(path.join(pack,'required.txt'),'fixture');
+  execFileSync('tar',['-czf',f.candidate,'-C',path.dirname(pack),'package']);
+  f.manager.installer = async () => {
+    fs.mkdirSync(f.root,{recursive:true});
+    fs.copyFileSync(path.join(pack,'package.json'), path.join(f.root,'package.json'));
+    const changed = JSON.parse(original);
+    changed.dependencies[PACKAGE] = 'file:candidate';
+    fs.writeFileSync(manifest,JSON.stringify(changed));
+  };
+  await assert.rejects(f.manager.install(f.candidate), /required\.txt.*ENOENT.*安装前依赖、安装与清单已恢复/);
+  assert.equal(fs.existsSync(f.root),false);
+  assert.equal(fs.readFileSync(manifest,'utf8'),original);
+  assert.equal(fs.readFileSync(path.join(other,'index.js'),'utf8'),'leave alone');
+  assert.equal(fs.readFileSync(path.join(f.profile,'cordis.patch.yml'),'utf8'),'PRIVATE CURRENT SETTINGS');
+  assert.equal(fs.readFileSync(path.join(f.home,'prompt-inject.md'),'utf8'),'PRIVATE USER PROMPT');
+});
+
+test('backup copy failure preserves file error and never starts the installer', async t => {
+  const f = setup();
+  t.after(f.close);
+  const copy = fs.copyFileSync;
+  const source = fs.realpathSync(path.join(f.root,'client.js'));
+  t.mock.method(fs,'copyFileSync', (from,...args) => {
+    if (fs.realpathSync(from) === source) throw Error('UNKNOWN copyfile ' + from);
+    return copy(from,...args);
+  });
+  await assert.rejects(f.manager.install(f.candidate), /安装前备份失败.*UNKNOWN copyfile.*client\.js/);
+  assert.equal(f.installs.length,0);
+  assert.equal(fs.readFileSync(source,'utf8'),'original client');
+  assert.equal(f.manager.list().length,0);
+});
+test("Web rc.2 and rc.3 qualification requires the matching CLI and components, and excludes untested newer builds", () => {
+  const f = setup();
+  try {
+    fs.mkdirSync(path.join(f.aiBase, "dsh"));
+    for (const version of ["0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4"]) {
+      for (const pkg of ["dsh-agent-loop", "dsh-system-prompt", "dsh"]) {
+        fs.writeFileSync(path.join(f.aiBase, pkg, "package.json"), JSON.stringify({
+          name: "@deepseek-ai/" + pkg, version,
+        }));
+        if (pkg === "dsh-system-prompt") assert.equal(compatibility(f.aiBase).qualified, false);
+      }
+      assert.equal(compatibility(f.aiBase).qualified, version !== "0.3.0-rc.4");
+    }
+  } finally {
+    f.close();
+  }
 });
